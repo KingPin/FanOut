@@ -21,7 +21,7 @@ jobs:
           fetch-depth: 0  # Fetch all history for proper versioning
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27'
 
@@ -35,14 +35,23 @@ jobs:
           # Generate build timestamp
           echo "TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
 
+      - name: Static analysis (gofmt, go vet)
+        run: |
+          GOFMT_OUT=$(gofmt -l .)
+          if [ -n "$GOFMT_OUT" ]; then
+            echo "$GOFMT_OUT"
+            exit 1
+          fi
+          go vet ./...
+
       - name: Run unit tests
         run: |
           go mod download
-          go test -v ./...
+          go test -v -race ./...
 
       - name: Security scan (gosec)
         run: |
-          docker run --rm -v ${{ github.workspace }}:/src -w /src ghcr.io/securego/gosec:2.30.0 gosec ./...
+          docker run --rm -v ${{ github.workspace }}:/src -w /src ghcr.io/securego/gosec:2.31.0 ./...
 
       - name: Build for multiple platforms
         run: |
@@ -67,7 +76,7 @@ jobs:
 
       - name: Create Release
         id: create_release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: |
             dist/fanout-linux-amd64
