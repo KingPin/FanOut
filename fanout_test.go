@@ -255,6 +255,10 @@ func TestLoadConfig(t *testing.T) {
 		if size != defaultMaxBodySize {
 			t.Errorf("expected overflow fallback %d, got %d", defaultMaxBodySize, size)
 		}
+		size = parseByteSize("9223372036854775807B", defaultMaxBodySize, "MAX_BODY_SIZE", newLogger("warn", "json", &buf))
+		if size != defaultMaxBodySize {
+			t.Errorf("expected MaxInt64 fallback %d, got %d", defaultMaxBodySize, size)
+		}
 	})
 }
 
@@ -810,6 +814,118 @@ func TestSendRequest(t *testing.T) {
 		if resp.Status != http.StatusGatewayTimeout || resp.Attempts != 1 {
 			t.Errorf("want status=504, attempts=1; got %+v", resp)
 		}
+	})
+
+	t.Run("redacts target userinfo and query on transport error", func(t *testing.T) {
+		targetRaw := "http://alice:secret@127.0.0.1:1/hook?token=supersecret"
+		srv, logBuf, _ := newTestServer(t, map[string]string{
+			"TARGETS":        targetRaw,
+			"CLIENT_TIMEOUT": "100ms",
+			"MAX_RETRIES":    "1",
+		})
+		req := httptest.NewRequest(http.MethodGet, "/fanout", nil)
+		resp := srv.sendRequest(context.Background(), mustParseURL(t, targetRaw), req, http.Header{}, nil)
+
+		if resp.Status != http.StatusServiceUnavailable {
+			t.Errorf("status = %d, want 503", resp.Status)
+		}
+		for _, leaked := range []string{"alice", "secret", "supersecret"} {
+			if strings.Contains(resp.Error, leaked) {
+				t.Errorf("resp.Error leaked %q: %s", leaked, resp.Error)
+			}
+			if strings.Contains(logBuf.String(), leaked) {
+				t.Errorf("logs leaked %q: %s", leaked, logBuf.String())
+			}
+		}
+	})
+
+	t.Run("does not retry when parent context expires", func(t *testing.T) {
+		unblock := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-unblock
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+		defer close(unblock)
+
+		srv, _, _ := newTestServer(t, map[string]string{
+			"TARGETS":         server.URL,
+			"MAX_RETRIES":     "2",
+			"METRICS_ENABLED": "true",
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+
+		req := httptest.NewRequest(http.MethodGet, "/fanout", nil)
+		resp := srv.sendRequest(ctx, mustParseURL(t, server.URL), req, http.Header{}, nil)
+		if resp.Attempts != 1 || resp.Status != http.StatusServiceUnavailable {
+			t.Errorf("want attempts=1, status=503; got %+v", resp)
+		}
+
+		mw := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(mw, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if strings.Contains(mw.Body.String(), "fanout_retries_total") {
+			t.Errorf("expected no fanout_retries_total metric when parent ctx expired, got:\n%s", mw.Body.String())
+		}
+	})
+
+	t.Run("retry_success metric only increments on non-5xx recovery", func(t *testing.T) {
+		t.Run("all 5xx attempts exhausted", func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer server.Close()
+
+			srv, _, _ := newTestServer(t, map[string]string{
+				"TARGETS":         server.URL,
+				"MAX_RETRIES":     "1",
+				"METRICS_ENABLED": "true",
+			})
+			req := httptest.NewRequest(http.MethodGet, "/fanout", nil)
+			resp := srv.sendRequest(context.Background(), mustParseURL(t, server.URL), req, http.Header{}, nil)
+			if resp.Status != http.StatusInternalServerError || resp.Attempts != 2 {
+				t.Errorf("want status=500, attempts=2; got %+v", resp)
+			}
+
+			mw := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(mw, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			body := mw.Body.String()
+			if !strings.Contains(body, `fanout_retries_total{status="server_error"`) {
+				t.Errorf("expected server_error retry metric, got:\n%s", body)
+			}
+			if strings.Contains(body, "fanout_retry_success_total") {
+				t.Errorf("did not expect fanout_retry_success_total on exhausted 5xx, got:\n%s", body)
+			}
+		})
+
+		t.Run("recovers to 200 on retry", func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Retry-Count") == "1" {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer server.Close()
+
+			srv, _, _ := newTestServer(t, map[string]string{
+				"TARGETS":         server.URL,
+				"MAX_RETRIES":     "1",
+				"METRICS_ENABLED": "true",
+			})
+			req := httptest.NewRequest(http.MethodGet, "/fanout", nil)
+			resp := srv.sendRequest(context.Background(), mustParseURL(t, server.URL), req, http.Header{}, nil)
+			if resp.Status != http.StatusOK || resp.Attempts != 2 {
+				t.Errorf("want status=200, attempts=2; got %+v", resp)
+			}
+
+			mw := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(mw, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			body := mw.Body.String()
+			if !strings.Contains(body, `fanout_retry_success_total{attempts="2"`) {
+				t.Errorf("expected fanout_retry_success_total with attempts=\"2\", got:\n%s", body)
+			}
+		})
 	})
 }
 

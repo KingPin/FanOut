@@ -177,7 +177,7 @@ func parseByteSize(raw string, fallback int64, envName string, logger *slog.Logg
 		logger.Warn("Invalid byte size env var, using default", "env", envName, "value", raw, "default", fallback, "error", err)
 		return fallback
 	}
-	if size == 0 || size > math.MaxInt64 {
+	if size == 0 || size >= math.MaxInt64 {
 		logger.Warn("Byte size env var out of range, using default", "env", envName, "value", raw, "default", fallback)
 		return fallback
 	}
@@ -521,6 +521,19 @@ func redactRawURL(raw string) string {
 	return "<invalid>"
 }
 
+func sanitizeURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		sanitized := *ue
+		sanitized.URL = redactRawURL(ue.URL)
+		return &sanitized
+	}
+	return err
+}
+
 // sanitizeHeaders deep-copies request headers, strips hop-by-hop and
 // Connection-nominated headers, and either strips or warns about sensitive headers.
 func sanitizeHeaders(original http.Header, sensitive map[string]bool, stripSensitive bool, logger *slog.Logger) http.Header {
@@ -775,10 +788,11 @@ func (s *Server) sendRequest(ctx context.Context, target *url.URL, originalReq *
 		// #nosec G107 G704 -- validated target URL at startup; query string forwarded
 		req, err := http.NewRequestWithContext(ctx, originalReq.Method, targetURL, bodyReader)
 		if err != nil {
+			safeErr := sanitizeURLError(err)
 			resp.Status = http.StatusInternalServerError
 			resp.Attempts = attempts + 1
-			resp.Error = fmt.Sprintf("Failed to create request: %v", err)
-			s.logger.Error("Failed to create downstream request", "target", redactedTarget, "error", err)
+			resp.Error = fmt.Sprintf("Failed to create request: %v", safeErr)
+			s.logger.Error("Failed to create downstream request", "target", redactedTarget, "error", safeErr)
 			return resp
 		}
 
@@ -798,12 +812,13 @@ func (s *Server) sendRequest(ctx context.Context, target *url.URL, originalReq *
 				}
 				response = nil
 			}
-			if isRetryableError(err) && attempts < s.cfg.MaxRetries {
+			safeErr := sanitizeURLError(err)
+			if ctx.Err() == nil && isRetryableError(err) && attempts < s.cfg.MaxRetries {
 				s.logger.Warn("Network error, retrying request",
 					"target", redactedTarget,
 					"attempt", fmt.Sprintf("%d/%d", attempts+1, s.cfg.MaxRetries),
 					"backoff", backoff.String(),
-					"error", err)
+					"error", safeErr)
 				if s.cfg.MetricsEnabled && s.metrics != nil {
 					s.metrics.retriesTotal.WithLabelValues(redactedTarget, "network_error").Inc()
 				}
@@ -813,12 +828,12 @@ func (s *Server) sendRequest(ctx context.Context, target *url.URL, originalReq *
 
 			resp.Status = http.StatusServiceUnavailable
 			resp.Attempts = attempts + 1
-			resp.Error = fmt.Sprintf("Request failed after %d attempts: %v", attempts+1, err)
-			s.logger.Error("Downstream request failed", "target", redactedTarget, "attempts", attempts+1, "error", err)
+			resp.Error = fmt.Sprintf("Request failed after %d attempts: %v", attempts+1, safeErr)
+			s.logger.Error("Downstream request failed", "target", redactedTarget, "attempts", attempts+1, "error", safeErr)
 			return resp
 		}
 
-		if response.StatusCode >= 500 && attempts < s.cfg.MaxRetries {
+		if ctx.Err() == nil && response.StatusCode >= 500 && attempts < s.cfg.MaxRetries {
 			s.logger.Warn("Server error status, retrying request",
 				"target", redactedTarget,
 				"attempt", fmt.Sprintf("%d/%d", attempts+1, s.cfg.MaxRetries),
@@ -873,7 +888,7 @@ func (s *Server) sendRequest(ctx context.Context, target *url.URL, originalReq *
 	resp.Body = string(respBody)
 	resp.Attempts = attempts + 1
 
-	if s.cfg.MetricsEnabled && s.metrics != nil && attempts > 0 {
+	if s.cfg.MetricsEnabled && s.metrics != nil && attempts > 0 && response.StatusCode < 500 {
 		s.metrics.retrySuccess.WithLabelValues(redactedTarget, strconv.Itoa(attempts+1)).Inc()
 	}
 
